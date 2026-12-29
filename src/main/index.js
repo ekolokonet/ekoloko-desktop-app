@@ -100,7 +100,9 @@ const PRESENCE_BUTTON_LABEL = "להורדת המשחק";
 const PRESENCE_BUTTON_DISCORD_LABEL = "הצטרפו לקהילה";
 const PRESENCE_BUTTON_URL = "https://ekoloko.org/";
 
-const CONTROL_BAR_HEIGHT = 100;
+// 2.0.1: no control bar (owner 12-30: the game fills the window). Its actions are in the
+// window's menu (Alt) with their shortcuts: buildActionsMenu.
+const CONTROL_BAR_HEIGHT = 0;
 const GAME_DEFAULT_WIDTH = 960;
 const GAME_DEFAULT_HEIGHT = 600;
 const ZOOM_MIN = 0.5;
@@ -385,8 +387,7 @@ function saveZoomPreference() {
   if (zoomSaveTimer) clearTimeout(zoomSaveTimer);
   zoomSaveTimer = setTimeout(() => {
     zoomSaveTimer = null;
-    saveSetting("zoomFit", zoomFitEnabled);
-    saveSetting("zoomLevel", manualZoom);
+    saveSetting("gameZoom", manualZoom);
   }, 400);
 }
 
@@ -727,24 +728,102 @@ function uninstallApp() {
   app.quit();
 }
 
+// ---------------------------------------------------------------------------
+// The control bar's actions (2.0.1: the bar is gone; they live in the window's
+// menu - Alt on Windows / Linux, the menu bar on macOS - with shortcuts)
+// ---------------------------------------------------------------------------
+
+function setGameZoom(zoomFactor) {
+  zoomFitEnabled = false;
+  manualZoom = clampZoom(zoomFactor);
+  saveZoomPreference();
+  refreshZoom();
+}
+
+async function setDarkMode(isDark) {
+  isDarkMode = isDark === true;
+  const bg = isDarkMode ? NIGHT : GREEN;
+  if (win) win.setBackgroundColor(bg);
+  if (gameView) {
+    gameView.setBackgroundColor(bg);
+    await applyDarkModeCSS(isDarkMode);
+  }
+}
+
+async function clearCacheAndReload() {
+  const wc = gameContents();
+  if (!wc) return;
+  // HTTP cache plus the page's own stores; cookies (the login) stay.
+  await wc.session.clearCache();
+  await wc.session.clearStorageData({
+    storages: ["localstorage", "indexdb", "serviceworkers", "cachestorage", "shadercache"],
+  });
+  wc.reload();
+}
+
+async function saveLogsFromMenu() {
+  let ok = false;
+  try {
+    ok = await saveLogsBundle();
+  } catch (e) {
+    logger.error("save-logs", (e && e.stack) || String(e));
+    dialog.showErrorBox("שמירת לוגים", "לא הצלחנו לשמור את הלוגים.");
+  }
+  return ok;
+}
+
+function restartApp() {
+  app.relaunch();
+  app.exit(0);
+}
+
+function buildActionsMenu() {
+  const view = {
+    label: "תצוגה",
+    submenu: [
+      { label: "מסך מלא", accelerator: "F11", click: () => win && win.setFullScreen(!win.isFullScreen()) },
+      { type: "separator" },
+      { label: "הגדלה", accelerator: "CmdOrCtrl+=", click: () => setGameZoom(manualZoom + 0.1) },
+      { label: "הקטנה", accelerator: "CmdOrCtrl+-", click: () => setGameZoom(manualZoom - 0.1) },
+      { label: "גודל רגיל (100%)", accelerator: "CmdOrCtrl+0", click: () => setGameZoom(1) },
+      { type: "separator" },
+      { label: "מצב לילה", type: "checkbox", checked: isDarkMode, click: (item) => setDarkMode(item.checked) },
+    ],
+  };
+  const help = {
+    label: "עזרה",
+    submenu: [
+      { label: "הפעלה מחדש", click: restartApp },
+      { label: "ניקוי מטמון וטעינה מחדש", click: clearCacheAndReload },
+      { label: "שמירת לוגים...", click: saveLogsFromMenu },
+      { type: "separator" },
+      ...(DISCORD_CLIENT_ID
+        ? [{
+            label: "דיסקורד: להציג שם ומיקום",
+            type: "checkbox",
+            checked: presenceShowDetails,
+            click: (item) => {
+              presenceShowDetails = item.checked;
+              saveSetting("presenceShowDetails", presenceShowDetails);
+              updatePresenceActivity();
+            },
+          }]
+        : []),
+      { label: "קהילת הדיסקורד", click: () => openExternal(DISCORD_URL) },
+    ],
+  };
+  return [view, help];
+}
+
 function createAppMenu() {
   if (process.platform === "darwin") {
     // macOS needs an app menu for Cmd+Q / copy / paste.
-    Menu.setApplicationMenu(Menu.buildFromTemplate([{ role: "appMenu" }, { role: "editMenu" }, { role: "windowMenu" }]));
+    Menu.setApplicationMenu(Menu.buildFromTemplate([{ role: "appMenu" }, { role: "editMenu" }, ...buildActionsMenu(), { role: "windowMenu" }]));
     return;
   }
-  if (process.platform !== "win32") {
-    Menu.setApplicationMenu(null);
-    return;
-  }
-  Menu.setApplicationMenu(
-    Menu.buildFromTemplate([
-      {
-        label: "File",
-        submenu: [{ label: "Uninstall ekoloko", click: uninstallApp }, { type: "separator" }, { role: "quit" }],
-      },
-    ])
-  );
+  const file = { label: "קובץ", submenu: [{ role: "quit", label: "יציאה" }] };
+  if (process.platform === "win32") file.submenu.unshift({ label: "הסרת ekoloko", click: uninstallApp }, { type: "separator" });
+  Menu.setApplicationMenu(Menu.buildFromTemplate([file, ...buildActionsMenu()]));
 }
 
 // ---------------------------------------------------------------------------
@@ -834,13 +913,8 @@ function registerIpc() {
     if (win) win.setFullScreen(!win.isFullScreen());
   });
 
-  onControl("control-bar-height", (height) => {
-    const h = Math.round(Number(height));
-    if (!isFinite(h) || h <= 0 || h > 400 || h === controlBarHeight) return;
-    controlBarHeight = h;
-    setViewBounds();
-    scheduleZoomRefresh();
-  });
+  // (the control page still loads under the game and reports its bar: no bar is shown, the game keeps the whole window)
+  onControl("control-bar-height", () => {});
 
   onControl("zoom-change", (zoomFactor) => {
     zoomFitEnabled = false;
@@ -862,20 +936,9 @@ function registerIpc() {
     if (isFinite(v)) applyVolume(Math.min(1, Math.max(0, v)));
   });
 
-  onControl("restart", () => {
-    app.relaunch();
-    app.exit(0);
-  });
+  onControl("restart", restartApp);
 
-  onControl("dark-mode-toggle", async (isDark) => {
-    isDarkMode = isDark === true;
-    const bg = isDarkMode ? NIGHT : GREEN;
-    if (win) win.setBackgroundColor(bg);
-    if (gameView) {
-      gameView.setBackgroundColor(bg);
-      await applyDarkModeCSS(isDarkMode);
-    }
-  });
+  onControl("dark-mode-toggle", (isDark) => setDarkMode(isDark));
 
   onControl("open-discord", () => openExternal(DISCORD_URL));
 
@@ -935,8 +998,10 @@ app.whenReady().then(async () => {
 
   const settings = readSettings();
   presenceShowDetails = settings.presenceShowDetails === true;
-  zoomFitEnabled = settings.zoomFit !== false;
-  manualZoom = clampZoom(settings.zoomLevel !== undefined ? settings.zoomLevel : 1);
+  // (2.0.1: the game fits itself to its window, as in a browser: 100% unless the player zooms with Ctrl + / - (gameZoom).
+  // The bar's old fit / slider values - Flash-era page zoom, 180% on a big screen - are not carried over)
+  zoomFitEnabled = false;
+  manualZoom = clampZoom(settings.gameZoom !== undefined ? settings.gameZoom : 1);
 
   setupPermissions(session.defaultSession);
   await cookieMigration.restoreCookies(session.defaultSession, legacyCookies, logger);
